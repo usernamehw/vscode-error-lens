@@ -1,4 +1,5 @@
-import { DiagnosticSeverity, Selection, languages, window, type Diagnostic, type Position, type TextEditor, type TextEditorEdit, type Uri } from 'vscode';
+import { patchCoordinates } from '@mattbusel/throng-review/coordinates';
+import { extensions, DiagnosticSeverity, Selection, languages, window, type Diagnostic, type Position, type TextEditor, type TextEditorEdit, type Uri } from 'vscode';
 
 /**
  * Arguments for {@link nextProblemCommand} and {@link prevProblemCommand}
@@ -9,7 +10,7 @@ import { DiagnosticSeverity, Selection, languages, window, type Diagnostic, type
  * 	"key": "ctrl+shift+9",
  * 	"command": "errorLens.nextProblem",
  * 	"args": {
- * 		"scope": "file",// "file" | "allFiles"
+ * 		"scope": "file",// "file" | "allFiles" | "changedLines"
  * 		"sortOrder": "problemBySeverity",// "problem" | "problemBySeverity"
  * 		"diagnosticSeverity": ["error", "warning"]
  * 	}
@@ -17,8 +18,8 @@ import { DiagnosticSeverity, Selection, languages, window, type Diagnostic, type
  * ```
  */
 export interface GotoProblemArgs {
-	/** Search problems in the current file (default) or in all files. */
-	scope?: 'file' | 'allFiles';
+	/** Search problems in the current file (default), in all files, or on added lines of the saved file. */
+	scope?: 'file' | 'allFiles' | 'changedLines';
 	/**
 	 * Navigation order: document order (default) or errors first, then warnings, info, hints
 	 * (each group in document order).
@@ -98,6 +99,37 @@ async function revealProblem(entry: ProblemEntry, editor: TextEditor): Promise<v
 	}
 }
 
+interface GitExtension {
+	getAPI: (version: 1)=> {
+		getRepository: (uri: Uri)=> { diffWithHEAD: (path: string)=> Promise<string> } | undefined;
+	};
+}
+
+async function addedLines(editor: TextEditor): Promise<Set<number>> {
+	const lines = new Set<number>();
+	const document = editor.document;
+	if (document.isDirty || document.uri.scheme !== 'file') {
+		return lines;
+	}
+
+	try {
+		const git = await extensions.getExtension<GitExtension>('vscode.git')?.activate();
+		const repo = git?.getAPI(1).getRepository(document.uri);
+		if (repo) {
+			const patch = await repo.diffWithHEAD(document.uri.fsPath);
+			for (const row of patchCoordinates(patch)) {
+				if (row.type === 'added') {
+					lines.add(row.newLine - 1);
+				}
+			}
+		}
+	} catch {
+		// No usable HEAD or the built-in Git extension is unavailable.
+		return new Set<number>();
+	}
+	return lines;
+}
+
 async function gotoProblem(editor: TextEditor, args: GotoProblemArgs | undefined, direction: 1 | -1): Promise<void> {
 	const scope = args?.scope === 'allFiles' ? 'allFiles' : 'file';
 	const sortOrder = args?.sortOrder === 'problemBySeverity' ? 'problemBySeverity' : 'problem';
@@ -116,6 +148,15 @@ async function gotoProblem(editor: TextEditor, args: GotoProblemArgs | undefined
 	}
 
 	entries = entries.filter(entry => severities.has(severityToName[entry.diagnostic.severity]));
+
+	if (args?.scope === 'changedLines' && entries.length) {
+		const version = editor.document.version;
+		const lines = await addedLines(editor);
+		if (editor.document.version !== version) {
+			return;
+		}
+		entries = entries.filter(entry => lines.has(entry.diagnostic.range.start.line));
+	}
 
 	if (entries.length === 0) {
 		return;
